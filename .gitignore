@@ -6,3 +6,4 @@
 # examples and documentation outputs
 examples/*/out/
 docs/_build/
+.cache/
