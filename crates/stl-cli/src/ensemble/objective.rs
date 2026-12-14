@@ -13,8 +13,8 @@
 //! Every block compares the mean over the members with the target mean and
 //! their variance with the population variance.
 //! Physical-only calibrations instead use `kappa = x - mean(x)`, omit the
-//! Gaussian block completely, and divide the four retained blocks by four.
-//! With `sc_only`, only physical SC is evaluated, with no division by four.
+//! Gaussian block completely, and average the selected physical blocks over
+//! their number (`--terms`, default all four: SC, PS, PDF, MF).
 //!
 //! Members are split over groups of ranks as in `stl-synth` (`--groups`):
 //! the features of every member are gathered over `cross` before the
@@ -41,6 +41,81 @@ type C64 = Complex64;
 
 /// Blocks of the last evaluation, in the order GSC, PSC, PS, PDF, MF.
 pub const BLOCKS: [&str; 5] = ["gaussian_sc", "physical_sc", "power", "pdf", "mf"];
+
+/// Selected physical blocks; canonical order is `sc, ps, pdf, mf`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Terms {
+    /// Physical scattering-covariance block.
+    pub sc: bool,
+    /// Power-spectrum block.
+    pub ps: bool,
+    /// One-point PDF block.
+    pub pdf: bool,
+    /// Minkowski-functionals block.
+    pub mf: bool,
+}
+
+impl Default for Terms {
+    fn default() -> Self {
+        Terms::ALL
+    }
+}
+
+impl Terms {
+    /// All four physical blocks.
+    pub const ALL: Terms = Terms { sc: true, ps: true, pdf: true, mf: true };
+
+    /// Parses comma-separated names; rejects unknown, duplicate or empty terms.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut t = Terms { sc: false, ps: false, pdf: false, mf: false };
+        for name in text.split(',').map(str::trim) {
+            let flag = match name {
+                "sc" => &mut t.sc,
+                "ps" => &mut t.ps,
+                "pdf" => &mut t.pdf,
+                "mf" => &mut t.mf,
+                "" => return Err("--terms: empty term".into()),
+                other => return Err(format!("--terms: unknown term {other:?} (expected sc, ps, pdf, mf)")),
+            };
+            if *flag {
+                return Err(format!("--terms: duplicate term {name:?}"));
+            }
+            *flag = true;
+        }
+        if t.count() == 0 {
+            return Err("--terms: select at least one of sc, ps, pdf, mf".into());
+        }
+        Ok(t)
+    }
+
+    /// Number of selected blocks.
+    pub fn count(self) -> usize {
+        usize::from(self.sc) + usize::from(self.ps) + usize::from(self.pdf) + usize::from(self.mf)
+    }
+
+    /// Selected names in canonical order.
+    pub fn names(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.sc {
+            out.push("sc");
+        }
+        if self.ps {
+            out.push("ps");
+        }
+        if self.pdf {
+            out.push("pdf");
+        }
+        if self.mf {
+            out.push("mf");
+        }
+        out
+    }
+
+    /// Whether any harmonic/PDF/MF block is selected.
+    pub fn harmonic(self) -> bool {
+        self.ps || self.pdf || self.mf
+    }
+}
 
 /// Host memory for the Minkowski states of a group's members between the
 /// forward and the reverse pass (4 GiB: nside 2048 recomputes them).
@@ -82,6 +157,8 @@ pub struct EnsembleObjective<'o, 'a, C: Comm> {
     mk: Minkowski,
     /// Upper band centre of the C_l variance term.
     cutoff: f64,
+    /// Selected physical blocks (ignored in the original five-block mode).
+    terms: Terms,
     npix: usize,
     /// Blocks of the last evaluation, in the order of [`BLOCKS`].
     pub last: RefCell<[Block; 5]>,
@@ -114,6 +191,7 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
         members: usize,
         first_member: usize,
         cutoff: f64,
+        terms: Terms,
     ) -> Result<Self, String> {
         let nside = cal.nside;
         if plan.len() != cal.plan_len || g.geo.pixels(0) != 12 * nside * nside {
@@ -122,12 +200,15 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
         if members < 2 {
             return Err("the population losses need at least two members".into());
         }
-        if cal.sc_only && !cal.physical_only {
-            return Err("SC-only requires a physical-only calibration".into());
+        if !cal.physical_only && terms != Terms::ALL {
+            return Err("--terms requires --physical-only".into());
         }
         let lmax = 3 * nside - 1;
-        let (windows, centers) = if cal.sc_only { (vec![], vec![]) } else { band_windows(lmax, cal.physical_only) };
-        if !cal.sc_only && !(20.0..=lmax as f64).contains(&cutoff) {
+        let need_ps = !cal.physical_only || terms.ps;
+        let need_pdf = !cal.physical_only || terms.pdf;
+        let need_sht = !cal.physical_only || terms.ps || terms.mf;
+        let (windows, centers) = if need_ps { band_windows(lmax, cal.physical_only) } else { (vec![], vec![]) };
+        if need_ps && !(20.0..=lmax as f64).contains(&cutoff) {
             return Err(format!("C_l variance cutoff {cutoff} outside [20, {lmax}]"));
         }
         let t = &cal.targets;
@@ -140,12 +221,13 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
             members,
             first_member,
             coords: ScCoordinates::new(plan, nside)?,
-            sht: if cal.sc_only { None } else { Some(Sht::new(nside, lmax)) },
+            sht: if need_sht { Some(Sht::new(nside, lmax)) } else { None },
             windows,
             centers,
-            cic: if cal.sc_only { Cic::new(0.0, 1.0, 100) } else { Cic::new(t.pdf_support[0], t.pdf_support[1], 100) },
+            cic: if need_pdf { Cic::new(t.pdf_support[0], t.pdf_support[1], 100) } else { Cic::new(0.0, 1.0, 100) },
             mk: Minkowski::default(),
             cutoff,
+            terms,
             npix: 12 * nside * nside,
             last: RefCell::new([Block::default(); 5]),
             timers: Default::default(),
@@ -160,6 +242,26 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
 
     fn local(&self) -> usize {
         self.g.batch
+    }
+
+    fn sc_active(&self) -> bool {
+        !self.cal.physical_only || self.terms.sc
+    }
+
+    fn ps_active(&self) -> bool {
+        !self.cal.physical_only || self.terms.ps
+    }
+
+    fn pdf_active(&self) -> bool {
+        !self.cal.physical_only || self.terms.pdf
+    }
+
+    fn mf_active(&self) -> bool {
+        !self.cal.physical_only || self.terms.mf
+    }
+
+    fn harmonic_active(&self) -> bool {
+        self.ps_active() || self.pdf_active() || self.mf_active()
     }
 
     /// Rows `[local, w]` of this group's members -> rows `[members, w]` of all.
@@ -249,66 +351,85 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
     /// Band powers, CIC and Minkowski functionals of the members' whole
     /// physical maps on the host, and what their cotangents need.
     fn host_forward(&self, kfull: &[f64], kept: &mut HostPass) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let sht = self.sht.as_ref().expect("harmonic terms enabled");
-        let t = Instant::now();
         let local = self.local();
+        let (do_ps, do_pdf, do_mf) = (self.ps_active(), self.pdf_active(), self.mf_active());
+        let sht = self.sht.as_ref();
         let mut pw = Vec::with_capacity(local * self.windows.len());
         let mut hist = Vec::with_capacity(local * self.cic.bins);
+        let t = Instant::now();
         for row in kfull.chunks(self.npix) {
-            let (p, a) = band_powers(sht, &self.windows, row);
-            pw.extend(p);
-            kept.alms.push(a);
-            hist.extend(self.cic.forward(row));
+            if do_ps {
+                let (p, a) = band_powers(sht.expect("power term enabled"), &self.windows, row);
+                pw.extend(p);
+                kept.alms.push(a);
+            }
+            if do_pdf {
+                hist.extend(self.cic.forward(row));
+            }
         }
-        self.tick("power_pdf_forward", t);
+        if do_ps || do_pdf {
+            self.tick("power_pdf_forward", t);
+        }
         // Minkowski states (six maps per member) kept for the cotangent when
         // they take at most MF_STATE_BYTES, else recomputed (the source's replay).
         let t = Instant::now();
         let keep = local * self.npix * 6 * 8 <= MF_STATE_BYTES;
         let mut mfv = Vec::with_capacity(local * self.mk.count());
-        for row in kfull.chunks(self.npix) {
-            let (v, s) = self.mk.forward(sht, row);
-            mfv.extend(v);
-            if keep {
-                kept.states.push(s);
+        if do_mf {
+            for row in kfull.chunks(self.npix) {
+                let (v, s) = self.mk.forward(sht.expect("mf term enabled"), row);
+                mfv.extend(v);
+                if keep {
+                    kept.states.push(s);
+                }
             }
+            self.tick("mf_forward", t);
         }
-        self.tick("mf_forward", t);
         (pw, hist, mfv)
     }
 
     /// Map cotangents `[local, npix]` on the host from the cotangents of this
     /// group's members' band powers, CIC and functionals.
     fn host_reverse(&self, kfull: &[f64], kept: HostPass, cps: &[f64], cpdf: &[f64], cmf: &[f64]) -> Vec<f64> {
-        let sht = self.sht.as_ref().expect("harmonic terms enabled");
+        let (do_ps, do_pdf, do_mf) = (self.ps_active(), self.pdf_active(), self.mf_active());
+        let sht = self.sht.as_ref();
         let (nb, bins, nm) = (self.windows.len(), self.cic.bins, self.mk.count());
-        let t = Instant::now();
         let mut hk = vec![0.0; self.local() * self.npix];
-        for (m, row) in kfull.chunks(self.npix).enumerate() {
-            let g1 = band_powers_vjp(sht, &self.windows, &kept.alms[m], &cps[m * nb..(m + 1) * nb]);
-            let g2 = self.cic.vjp(row, &cpdf[m * bins..(m + 1) * bins]);
-            let out = &mut hk[m * self.npix..(m + 1) * self.npix];
-            out.iter_mut().zip(g1.iter().zip(&g2)).for_each(|(o, (p, q))| *o = p + q);
+        if do_ps || do_pdf {
+            let t = Instant::now();
+            for (m, row) in kfull.chunks(self.npix).enumerate() {
+                let g1 = if do_ps {
+                    band_powers_vjp(sht.expect("power term enabled"), &self.windows, &kept.alms[m], &cps[m * nb..(m + 1) * nb])
+                } else {
+                    vec![0.0; self.npix]
+                };
+                let g2 = if do_pdf { self.cic.vjp(row, &cpdf[m * bins..(m + 1) * bins]) } else { vec![0.0; self.npix] };
+                let out = &mut hk[m * self.npix..(m + 1) * self.npix];
+                out.iter_mut().zip(g1.iter().zip(&g2)).for_each(|(o, (p, q))| *o = p + q);
+            }
+            self.tick("power_pdf_reverse", t);
         }
-        self.tick("power_pdf_reverse", t);
-        let t = Instant::now();
-        let mut states = kept.states.into_iter();
-        for (m, row) in kfull.chunks(self.npix).enumerate() {
-            let state = match states.next() {
-                Some(s) => s,
-                None => self.mk.forward(sht, row).1,
-            };
-            let g3 = self.mk.vjp(sht, &state, &cmf[m * nm..(m + 1) * nm]);
-            hk[m * self.npix..(m + 1) * self.npix].iter_mut().zip(g3).for_each(|(o, v)| *o += v);
+        if do_mf {
+            let t = Instant::now();
+            let sht = sht.expect("mf term enabled");
+            let mut states = kept.states.into_iter();
+            for (m, row) in kfull.chunks(self.npix).enumerate() {
+                let state = match states.next() {
+                    Some(s) => s,
+                    None => self.mk.forward(sht, row).1,
+                };
+                let g3 = self.mk.vjp(sht, &state, &cmf[m * nm..(m + 1) * nm]);
+                hk[m * self.npix..(m + 1) * self.npix].iter_mut().zip(g3).for_each(|(o, v)| *o += v);
+            }
+            self.tick("mf_reverse", t);
         }
-        self.tick("mf_reverse", t);
         hk
     }
 
     /// Runs the harmonic terms on `gpu` (`--harmonic gpu`).
     #[cfg(feature = "gpu")]
     pub fn use_device_terms(&mut self, gpu: std::sync::Arc<stl_gpu::Gpu>) -> Result<(), String> {
-        if !self.cal.sc_only {
+        if self.harmonic_active() {
             self.gpu_terms = Some(RefCell::new(GpuTerms::new(gpu, self.sht.as_ref().expect("harmonic terms enabled"), &self.mk)?));
         }
         Ok(())
@@ -367,10 +488,15 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
             out
         };
         let t = Instant::now();
-        let (psc, mut gk) = self.sc_block(self.k, &kx, true);
-        self.tick("physical_sc", t);
+        let (psc, mut gk) = if self.sc_active() {
+            let out = self.sc_block(self.k, &kx, true);
+            self.tick("physical_sc", t);
+            out
+        } else {
+            (Block::default(), vec![0.0; x.len()])
+        };
         let local = self.local();
-        let (ps, pdf, mf) = if self.cal.sc_only {
+        let (ps, pdf, mf) = if !self.harmonic_active() {
             // No feature evaluation, cotangents, whole-map harmonic buffers
             // or feature collectives for the disabled blocks.
             (Block::default(), Block::default(), Block::default())
@@ -384,14 +510,30 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
                 None => self.host_forward(&kfull, &mut kept),
             };
             let tg = &self.cal.targets;
-            let (ps, cps) = power_loss(&self.gather_rows(&pw, nb), &tg.power_mean, &tg.power_var, &self.centers, self.cutoff).expect("C_l block");
-            let (pdf, cpdf) = pdf_loss(&self.gather_rows(&hist, bins), &tg.pdf_mean, &tg.pdf_var);
-            let (mf, cmf) = mf_loss(&self.gather_rows(&mfv, nm), &tg.mf_mean, &tg.mf_var);
-            let (a, b) = (self.first_member, self.first_member + local);
-            let (cps, cpdf, cmf) = (&cps[a * nb..b * nb], &cpdf[a * bins..b * bins], &cmf[a * nm..b * nm]);
-            let hk = match self.device_reverse(&kfull, cps, cpdf, cmf) {
+            let (ps, cps) = if self.ps_active() {
+                let (b, c) = power_loss(&self.gather_rows(&pw, nb), &tg.power_mean, &tg.power_var, &self.centers, self.cutoff).expect("C_l block");
+                let a = self.first_member * nb;
+                (b, c[a..a + local * nb].to_vec())
+            } else {
+                (Block::default(), vec![0.0; local * nb])
+            };
+            let (pdf, cpdf) = if self.pdf_active() {
+                let (b, c) = pdf_loss(&self.gather_rows(&hist, bins), &tg.pdf_mean, &tg.pdf_var);
+                let a = self.first_member * bins;
+                (b, c[a..a + local * bins].to_vec())
+            } else {
+                (Block::default(), vec![0.0; local * bins])
+            };
+            let (mf, cmf) = if self.mf_active() {
+                let (b, c) = mf_loss(&self.gather_rows(&mfv, nm), &tg.mf_mean, &tg.mf_var);
+                let a = self.first_member * nm;
+                (b, c[a..a + local * nm].to_vec())
+            } else {
+                (Block::default(), vec![0.0; local * nm])
+            };
+            let hk = match self.device_reverse(&kfull, &cps, &cpdf, &cmf) {
                 Some(h) => h,
-                None => self.host_reverse(&kfull, kept, cps, cpdf, cmf),
+                None => self.host_reverse(&kfull, kept, &cps, &cpdf, &cmf),
             };
             let hk = self.owned(&hk);
             par_chunks(&mut gk, |lo, gs| gs.iter_mut().enumerate().for_each(|(i, a)| *a += hk[lo + i]));
@@ -405,7 +547,7 @@ impl<'o, 'a, C: Comm> EnsembleObjective<'o, 'a, C> {
         self.g.comm.allreduce_sum(&mut sums);
         let sl = self.owned(&slope);
         let npix = self.npix as f64;
-        let norm = if self.cal.sc_only { 1.0 } else if self.cal.physical_only { 4.0 } else { 5.0 };
+        let norm = if self.cal.physical_only { self.terms.count() as f64 } else { 5.0 };
         par_chunks(&mut grad, |lo, gs| {
             for (i, v) in gs.iter_mut().enumerate() {
                 let p = lo + i;
@@ -430,5 +572,15 @@ mod physical_tests {
         assert_eq!(centers[..15], legacy_centers[..15]);
         assert_eq!(centers[15], 6143.0);
         assert_eq!(super::band_windows(6143, false).1, legacy_centers);
+    }
+
+    #[test]
+    fn terms_parse_and_keep_canonical_order() {
+        assert_eq!(super::Terms::parse("pdf,sc").unwrap(), super::Terms { sc: true, ps: false, pdf: true, mf: false });
+        assert_eq!(super::Terms::parse("pdf,sc").unwrap().names(), ["sc", "pdf"]);
+        assert_eq!(super::Terms::parse("mf,ps,pdf,sc").unwrap(), super::Terms::ALL);
+        assert!(super::Terms::parse("").is_err());
+        assert!(super::Terms::parse("sc,sc").is_err());
+        assert!(super::Terms::parse("gsc").is_err());
     }
 }

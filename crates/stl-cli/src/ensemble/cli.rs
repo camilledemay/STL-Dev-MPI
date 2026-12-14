@@ -1,7 +1,7 @@
 //! `stl-ensemble calibrate | run`: the command of the ensemble objective.
 
-use super::calibration::{calibrate, calibrate_physical, calibrate_physical_sc, degrade, Calibration};
-use super::objective::{EnsembleObjective, BLOCKS};
+use super::calibration::{calibrate, calibrate_physical, degrade, Calibration};
+use super::objective::{EnsembleObjective, Terms, BLOCKS};
 use crate::{pixel_normal, proc_memory};
 use num_complex::Complex64;
 use serde_json::json;
@@ -26,8 +26,8 @@ Ensemble synthesis with the objective of P. Campeti (STL_ensemble v2, variance
 ratio): B members whose Gaussian maps g are the variable, kappa = f(g) - mean
 through the pooled LUT of the references, and
   L = (L_GSC + L_PSC + L_PS + L_PDF + L_MF) / 5
-on the SC statistics of g and of kappa (full plan, J = log2(nside) + 1, L = 4,
-kernel 5), the 16 log C_l bands, the CIC PDF and the harmonic Minkowski
+on the SC statistics of g and of kappa (full plan, J = log2(nside) + 1, L = 4
+by default, kernel 5), the 16 log C_l bands, the CIC PDF and the harmonic Minkowski
 functionals of kappa, each on the mean over the members (against the mean of a
 bootstrap draw of the references) and on their variance (against the variance
 of the references).  See docs/campeti_merge.md.
@@ -35,9 +35,11 @@ of the references).  See docs/campeti_merge.md.
 Physical-only v1.1.0 (2026-11-04): add --physical-only to BOTH commands.
 The variable is kappa, with its mean removed; no LUT or Gaussian SC is used.
   L = (L_PSC + L_PS + L_PDF + L_MF) / 4
-The calibration uses centered physical references and their physical C_l.
-Add --sc-only to BOTH commands as well to keep only L_PSC (mean and variance).
-PS, PDF and MF are then skipped entirely; C_l is used only for initialization.
+The calibration uses centered physical references and their physical C_l and
+always stores every block's targets, so one calibration serves any selection.
+On run, --terms selects any non-empty subset of sc,ps,pdf,mf (default all
+four); the objective is the mean over the selected blocks. PS, PDF and MF are
+skipped when not selected; --ps-variance-upper is only needed with ps.
 
 calibrate:
   --references MAP...   reference maps (NESTED .npy / .fits, nside >= N), until the next option
@@ -56,20 +58,25 @@ run:
                         otherwise Gaussian coordinates; default Gaussian
                         random fields with the mean C_l of the drawn references (--seed + m)
   --seed N              default 61022026
+  --terms LIST          run only: comma-separated subset of sc,ps,pdf,mf
+                        (default all four; physical-only only)
   --ps-variance-upper X upper band centre of the C_l variance term (default 383 at nside 128;
-                        required otherwise, ignored with --sc-only)
+                        required otherwise, ignored without ps)
   --history-size N      L-BFGS history (default 10)
   --checkpoint N        every N evaluations, the maps of the lowest loss so far: PREFIX_checkpoint_mMMM_*
                         and PREFIX_checkpoint.json (restart with --init PREFIX_checkpoint_m{m}_gaussian_nested.npy)
   --harmonic cpu|gpu    where the C_l, PDF and Minkowski terms run (default gpu with --gpu;
-                        the device needs cuFFT, libcufft.so or STL_CUFFT; ignored with --sc-only)
+                        the device needs cuFFT, libcufft.so or STL_CUFFT; ignored without ps/pdf/mf)
   --out PREFIX          PREFIX.json, PREFIX_mMMM_physical_nested.npy; also Gaussian maps
                         in the original mode (omitted with --physical-only)
 both:
-  --physical-only      four physical blocks; requires its own physical calibration
-  --sc-only            only physical SC; requires --physical-only and a fresh SC-only calibration
+  --physical-only      centered physical variable and its blocks; requires a physical calibration
   --rotation DIR        orientation-aligned frame: the per-level angle_dg<d>.npy of DIR
                         (stl-rotation); the same DIR on calibrate and run
+  --L N                 orientations of the wavelet (default 4; even when a frame is
+                        used, whose estimator pairs orientations).  Calibrate only: a
+                        run takes them from its calibration.  The plan, the cost and
+                        the memory grow with L (S1/S2 as L, S3 as L^2, S4 as L^3)
   --block-pixels N      CPU engine block (default 16384)
   --ranks N             thread ranks (builds without MPI)
   --gpu, --gpu-conv F, --gpu-fields F, --gpu-cache C, --geometry-cache P, --gpu-block-rows N
@@ -80,10 +87,10 @@ both:
 /// Options of `stl-ensemble` (see [`USAGE`]).
 #[derive(Clone, Debug, Default)]
 pub struct Args {
-    /// Direct physical variable and the four physical loss blocks.
+    /// Direct physical variable and the selected physical loss blocks.
     pub physical_only: bool,
-    /// Only physical SC; requires `physical_only` on calibrate and run.
-    pub sc_only: bool,
+    /// Selected physical blocks on `run` (`None`: all four).
+    pub terms: Option<Terms>,
     /// The command: `calibrate` or `run`.
     pub command: String,
     /// `--references`: reference maps (NESTED `.npy` / `.fits`), up to the
@@ -127,6 +134,9 @@ pub struct Args {
     pub out: Option<String>,
     /// `--rotation`: directory of the orientation-aligned frame (ADR 0002).
     pub rotation: Option<PathBuf>,
+    /// `--L` / `--orientations`: wavelet orientations of `calibrate`
+    /// (default 4); `run` takes them from its calibration.
+    pub orientations: Option<usize>,
     /// `--block-pixels`: CPU engine block (default 16384).
     pub block_pixels: usize,
     /// `--ranks`: thread ranks in builds without MPI (default 1).
@@ -173,7 +183,8 @@ impl Args {
         while let Some(k) = it.next() {
             match k.as_str() {
                 "--physical-only" => a.physical_only = true,
-                "--sc-only" => a.sc_only = true,
+                "--sc-only" => return Err("--sc-only was removed: use --physical-only --terms sc on run; calibrate always builds all four blocks".into()),
+                "--terms" => a.terms = Some(Terms::parse(it.next().ok_or("--terms needs a list")?)?),
                 "--references" => {
                     while let Some(v) = it.peek() {
                         if v.starts_with("--") {
@@ -200,6 +211,7 @@ impl Args {
                 "--checkpoint" => a.checkpoint = num(it.next(), k)?,
                 "--out" => a.out = Some(it.next().ok_or("--out needs a value")?.clone()),
                 "--rotation" => a.rotation = Some(it.next().ok_or("--rotation needs a directory")?.into()),
+                "--L" | "--orientations" => a.orientations = Some(num(it.next(), k)?),
                 "--block-pixels" => a.block_pixels = num(it.next(), k)?,
                 "--ranks" => a.ranks = num(it.next(), k)?,
                 "--quiet" => a.quiet = true,
@@ -224,8 +236,14 @@ impl Args {
             "calibrate" if a.references.len() < 2 || a.nside == 0 || a.out.is_none() => Err("calibrate needs --references (two or more), --nside and --out".into()),
             "run" if a.calibration.is_none() || a.out.is_none() => Err("run needs --calibration and --out".into()),
             "calibrate" | "run" => {
-                if a.sc_only && !a.physical_only {
-                    return Err("--sc-only requires --physical-only on both calibrate and run".into());
+                if a.command == "calibrate" && a.terms.is_some() {
+                    return Err("--terms is only for run; calibrate always builds all four physical blocks".into());
+                }
+                if a.command == "run" && a.terms.is_some() && !a.physical_only {
+                    return Err("--terms requires --physical-only".into());
+                }
+                if a.orientations == Some(0) {
+                    return Err("--L: at least one orientation".into());
                 }
                 if a.physical_only && (a.ensemble < 2 || a.groups == 0 || a.history_size == 0) {
                     return Err("physical-only: ensemble >= 2, groups >= 1 and history-size >= 1 required".into());
@@ -233,7 +251,8 @@ impl Args {
                 if a.gpu && !cfg!(feature = "gpu") {
                     return Err("--gpu: built without the feature gpu".into());
                 }
-                if a.harmonic_gpu == Some(true) && !a.gpu && !a.sc_only {
+                let harmonic = !a.physical_only || a.terms.unwrap_or_default().harmonic();
+                if a.harmonic_gpu == Some(true) && !a.gpu && harmonic {
                     return Err("--harmonic gpu needs --gpu".into());
                 }
                 Ok(a)
@@ -243,24 +262,37 @@ impl Args {
     }
 }
 
-/// The plan of the method: complete, one channel, J = log2(nside) + 1, L = 4, kernel 5.
-pub fn setup(nside: usize, scales: usize, block_pixels: usize) -> (LocalGeometry, EngineConfig, Vec<Coefficient>) {
-    let geo = LocalGeometry::new(nside as i64, 5, 4, Gauge::Cosmo, block_pixels);
+/// The plan of the method: complete, one channel, J = log2(nside) + 1,
+/// `orientations` (4 by default), kernel 5.
+pub fn setup(nside: usize, scales: usize, block_pixels: usize, orientations: usize) -> (LocalGeometry, EngineConfig, Vec<Coefficient>) {
+    let geo = LocalGeometry::new(nside as i64, 5, orientations, Gauge::Cosmo, block_pixels);
     let cfg = EngineConfig::new(scales, false);
-    let plan = build_plan(scales, 4, &cfg.j_to_dg, 1, None, &Family::ALL);
+    let plan = build_plan(scales, orientations, &cfg.j_to_dg, 1, None, &Family::ALL);
     (geo, cfg, plan)
 }
 
 /// [`setup`], on the orientation-aligned frame of `rotation` when given
-/// (ADR 0002).  The same geometry serves the calibration and the run.
+/// (ADR 0002).  The same geometry serves the calibration and the run.  A frame
+/// estimated with other orientations is another statistic, so it is refused.
 pub fn setup_rotated(
     nside: usize,
     scales: usize,
     block_pixels: usize,
+    orientations: usize,
     rotation: Option<&std::path::Path>,
 ) -> Result<(LocalGeometry, EngineConfig, Vec<Coefficient>), String> {
-    let (mut geo, cfg, plan) = setup(nside, scales, block_pixels);
+    let (mut geo, cfg, plan) = setup(nside, scales, block_pixels, orientations);
     if let Some(dir) = rotation {
+        if let Some(made) = crate::rotation::frame_orientations(dir) {
+            if made != orientations {
+                return Err(format!(
+                    "{}: frame estimated with L = {made}, this run has L = {orientations}; \
+                     rebuild it with `stl-rotation --L {orientations} --out {} -- ...`",
+                    dir.display(),
+                    dir.display()
+                ));
+            }
+        }
         geo.set_rotation(stl_mpi::io::read_rotation(dir, nside as i64)?);
     }
     Ok((geo, cfg, plan))
@@ -331,10 +363,11 @@ pub fn run_calibrate<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
         return Err("physical-only: nside must be a power of two, at least 8".into());
     }
     if args.physical_only && comm.rank() == 0 {
-        println!("[stl-ensemble] physical-only version 1.1.0 (2026-11-04): calibration (sc_only={})", args.sc_only);
+        println!("[stl-ensemble] physical-only version 1.1.0 (2026-11-04): calibration (all blocks)");
     }
     let scales = nside.ilog2() as usize + 1;
-    let (geo, cfg, plan) = setup_rotated(nside, scales, args.block_pixels, args.rotation.as_deref())?;
+    let orientations = args.orientations.unwrap_or(4);
+    let (geo, cfg, plan) = setup_rotated(nside, scales, args.block_pixels, orientations, args.rotation.as_deref())?;
     let mut physical = Vec::new();
     for p in &args.references {
         let x = read_map(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -361,12 +394,10 @@ pub fn run_calibrate<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
         probe.set_evaluator(Box::new(ev));
     }
     let names = args.references.iter().map(|p| p.display().to_string()).collect();
-    let cal = if args.sc_only {
-        calibrate_physical_sc(&physical, names, ids, &plan, scales, |x| probe.statistics_moments(&probe.slice(x)))?
-    } else if args.physical_only {
-        calibrate_physical(&physical, names, ids, &plan, scales, |x| probe.statistics_moments(&probe.slice(x)))?
+    let cal = if args.physical_only {
+        calibrate_physical(&physical, names, ids, &plan, scales, orientations, |x| probe.statistics_moments(&probe.slice(x)))?
     } else {
-        calibrate(&physical, names, ids, &plan, scales, args.knots, |x| probe.statistics_moments(&probe.slice(x)))?
+        calibrate(&physical, names, ids, &plan, scales, orientations, args.knots, |x| probe.statistics_moments(&probe.slice(x)))?
     };
     if comm.rank() == 0 {
         let out = args.out.as_ref().unwrap();
@@ -384,16 +415,50 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
     let path = args.calibration.as_ref().unwrap();
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cal = Calibration::from_json(&serde_json::from_str(&text).map_err(|e| e.to_string())?)?;
-    if cal.physical_only != args.physical_only || cal.sc_only != args.sc_only {
-        return Err("calibration mode mismatch: use the same --physical-only / --sc-only flags for calibrate and run; recalibrate when changing losses".into());
+    if cal.physical_only != args.physical_only {
+        return Err("calibration mode mismatch: use the same --physical-only flag for calibrate and run".into());
     }
-    let active = if cal.sc_only { 1..2 } else if cal.physical_only { 1..5 } else { 0..5 };
+    let terms = if cal.physical_only { args.terms.unwrap_or_default() } else { Terms::ALL };
+    if let Some(l) = args.orientations {
+        if l != cal.orientations {
+            return Err(format!(
+                "--L {l}: {} was calibrated with L = {}; pass --L {} (or no --L) or recalibrate",
+                path.display(),
+                cal.orientations,
+                cal.orientations
+            ));
+        }
+    }
+    let active: Vec<usize> = if cal.physical_only {
+        let mut v = Vec::new();
+        if terms.sc {
+            v.push(1);
+        }
+        if terms.ps {
+            v.push(2);
+        }
+        if terms.pdf {
+            v.push(3);
+        }
+        if terms.mf {
+            v.push(4);
+        }
+        v
+    } else {
+        (0..5).collect()
+    };
+    let active_names = || active.iter().map(|&i| BLOCKS[i]).collect::<Vec<_>>();
     let restart_kind = if cal.physical_only { "physical" } else { "gaussian" };
     if cal.physical_only && comm.rank() == 0 {
-        println!("[stl-ensemble] physical-only version 1.1.0 (2026-11-04): {}", if cal.sc_only { "[physical_sc]" } else { "[physical_sc, power, pdf, mf] / 4" });
+        println!(
+            "[stl-ensemble] physical-only version 1.1.0 (2026-11-04): [{}] / {}",
+            terms.names().join(", "),
+            terms.count()
+        );
     }
     let nside = cal.nside;
-    let cutoff = if cal.sc_only { 0.0 } else { match (args.ps_variance_upper, nside) {
+    let need_ps = !cal.physical_only || terms.ps;
+    let cutoff = if !need_ps { 0.0 } else { match (args.ps_variance_upper, nside) {
         (Some(x), _) => x,
         (None, 128) => 383.0,
         _ => return Err("--ps-variance-upper: required at this nside (383 is the source's value at 128)".into()),
@@ -414,7 +479,7 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
     let gcomm: &C = group.as_ref().unwrap_or(comm);
     let local = members / groups;
     let first = group_id * local;
-    let (geo, cfg, plan) = setup_rotated(nside, cal.scales, args.block_pixels, args.rotation.as_deref())?;
+    let (geo, cfg, plan) = setup_rotated(nside, cal.scales, args.block_pixels, cal.orientations, args.rotation.as_deref())?;
     let dummy = vec![Complex64::new(0.0, 0.0); local * plan.len()];
     #[allow(unused_mut)]
     let mut og = Objective::new(&geo, &cfg, &plan, &dummy, local, 1, gcomm);
@@ -434,7 +499,7 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
         (None, None)
     };
     #[allow(unused_mut)]
-    let mut obj = EnsembleObjective::new(&og, &ok, cross.as_ref(), &cal, &plan, members, first, cutoff)?;
+    let mut obj = EnsembleObjective::new(&og, &ok, cross.as_ref(), &cal, &plan, members, first, cutoff, terms)?;
     #[cfg(feature = "gpu")]
     if let (Some(gpu), true) = (dev_gpu, args.harmonic_gpu.unwrap_or(args.gpu)) {
         obj.use_device_terms(gpu)?;
@@ -524,8 +589,9 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
                 let ck = format!("{prefix}_checkpoint");
                 match write_members(&best.1, &ck) {
                     Ok(()) if root => {
-                        let state = json!({"evaluation": best.2, "loss": best.0, "blocks": blocks_history.borrow()[best.2 - 1][active.clone()].to_vec(),
-                            "block_names": &BLOCKS[active.clone()], "physical_only": cal.physical_only, "sc_only": cal.sc_only,
+                        let row = &blocks_history.borrow()[best.2 - 1];
+                        let state = json!({"evaluation": best.2, "loss": best.0, "blocks": active.iter().map(|&i| row[i]).collect::<Vec<f64>>(),
+                            "block_names": active_names(), "physical_only": cal.physical_only, "terms": terms.names(),
                             "evaluations_done": n, "seconds": started.elapsed().as_secs_f64(),
                             "restart": format!("--init {ck}_m{{m}}_{restart_kind}_nested.npy")});
                         if let Err(e) = std::fs::write(format!("{ck}.json"), serde_json::to_string_pretty(&state).unwrap()) {
@@ -546,7 +612,7 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
             println!(
                 "[stl-ensemble] evaluation {:4}  loss = {loss:.10e}  blocks = [{}]  t = {t:8.1} s",
                 i + 1,
-                b[active.clone()].iter().map(|v| format!("{:.6e}", v.loss)).collect::<Vec<_>>().join(", ")
+                active.iter().map(|&i| format!("{:.6e}", b[i].loss)).collect::<Vec<_>>().join(", ")
             );
         }
     };
@@ -568,16 +634,16 @@ pub fn run_synthesis<C: Comm>(args: &Args, comm: &C) -> Result<Option<serde_json
     let evals = eval_seconds.borrow();
     let per_eval = if evals.len() > 1 { evals[1..].iter().sum::<f64>() / (evals.len() - 1) as f64 } else { evals.first().copied().unwrap_or(0.0) };
     let report = json!({
-        "method": if cal.sc_only { "Physical-only v1.1.0 (2026-11-04), physical SC only, centered physical variable" } else if cal.physical_only { "Physical-only v1.1.0 (2026-11-04), four blocks, centered physical variable" } else { "P. Campeti, STL_ensemble v2 (variance ratio), five blocks, ported to Rust" },
-        "physical_only": cal.physical_only, "sc_only": cal.sc_only,
-        "nside": nside, "scales": cal.scales, "orientations": 4, "kernel": 5, "members": members, "groups": groups,
+        "method": if cal.physical_only { "Physical-only v1.1.0 (2026-11-04), centered physical variable, selected blocks" } else { "P. Campeti, STL_ensemble v2 (variance ratio), five blocks, ported to Rust" },
+        "physical_only": cal.physical_only, "terms": terms.names(),
+        "nside": nside, "scales": cal.scales, "orientations": cal.orientations, "kernel": cal.kernel, "members": members, "groups": groups,
         "ranks": comm.size(), "calibration": path, "references": cal.references, "bootstrap_ids": cal.bootstrap_ids,
-        "ps_variance_upper": if cal.sc_only { serde_json::Value::Null } else { json!(cutoff) }, "niter": args.niter, "max_eval": args.max_eval, "history_size": args.history_size,
-        "checkpoint": args.checkpoint, "init": args.init, "seed": seed, "gpu": gpu_info, "harmonic": if cal.sc_only { "disabled" } else if obj.device_terms() { "gpu" } else { "cpu" },
+        "ps_variance_upper": if !need_ps { serde_json::Value::Null } else { json!(cutoff) }, "niter": args.niter, "max_eval": args.max_eval, "history_size": args.history_size,
+        "checkpoint": args.checkpoint, "init": args.init, "seed": seed, "gpu": gpu_info, "harmonic": if cal.physical_only && !terms.harmonic() { "disabled" } else if obj.device_terms() { "gpu" } else { "cpu" },
         "evaluations": history.len(), "seconds": seconds, "setup_seconds": setup_seconds,
         "seconds_per_evaluation": per_eval, "first_evaluation_seconds": evals.first(),
-        "loss_history": &history, "blocks": &BLOCKS[active.clone()], "blocks_history": blocks_history.borrow().iter().map(|v| v[active.clone()].to_vec()).collect::<Vec<_>>(),
-        "loss_final": final_loss, "blocks_final": final_blocks[active.clone()].iter().map(|b| json!({"loss": b.loss, "mean": b.mean, "variance": b.variance})).collect::<Vec<_>>(),
+        "loss_history": &history, "blocks": active_names(), "blocks_history": blocks_history.borrow().iter().map(|v| active.iter().map(|&i| v[i]).collect::<Vec<f64>>()).collect::<Vec<_>>(),
+        "loss_final": final_loss, "blocks_final": active.iter().map(|&i| { let b = &final_blocks[i]; json!({"loss": b.loss, "mean": b.mean, "variance": b.variance}) }).collect::<Vec<_>>(),
         "timers_seconds": &*obj.timers.borrow(), "peak_rss_bytes_max_rank": peak, "device_memory": device_memory,
         "lbfgs_threads": std::env::var("STL_THREADS").ok(),
     });

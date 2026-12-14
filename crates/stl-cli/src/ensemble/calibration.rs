@@ -62,13 +62,11 @@ pub struct Targets {
 pub struct Calibration {
     /// Direct centered physical maps, without a LUT or Gaussian SC block.
     pub physical_only: bool,
-    /// Only the physical SC block; valid only with `physical_only`.
-    pub sc_only: bool,
     /// HEALPix nside of the members and of the references.
     pub nside: usize,
     /// Number of scales `J` of the plan.
     pub scales: usize,
-    /// Number of orientations `L` (4).
+    /// Number of orientations `L` (4 by default).
     pub orientations: usize,
     /// Wavelet stencil size (5).
     pub kernel: usize,
@@ -125,10 +123,11 @@ pub fn calibrate(
     ids: Vec<usize>,
     plan: &[Coefficient],
     scales: usize,
+    orientations: usize,
     nbins: usize,
     stats: impl FnMut(&[f64]) -> (Vec<C64>, Vec<f64>),
 ) -> Result<Calibration, String> {
-    calibrate_mode(physical, names, ids, plan, scales, nbins, false, false, stats)
+    calibrate_mode(physical, names, ids, plan, scales, orientations, nbins, false, stats)
 }
 
 /// The same physical targets, with centered references, no Gaussian
@@ -139,22 +138,10 @@ pub fn calibrate_physical(
     ids: Vec<usize>,
     plan: &[Coefficient],
     scales: usize,
+    orientations: usize,
     stats: impl FnMut(&[f64]) -> (Vec<C64>, Vec<f64>),
 ) -> Result<Calibration, String> {
-    calibrate_mode(physical, names, ids, plan, scales, 0, true, false, stats)
-}
-
-/// Centered physical SC targets only. The reference C_l is retained solely
-/// to initialize Gaussian random fields; PS, PDF and MF targets are absent.
-pub fn calibrate_physical_sc(
-    physical: &[Vec<f64>],
-    names: Vec<String>,
-    ids: Vec<usize>,
-    plan: &[Coefficient],
-    scales: usize,
-    stats: impl FnMut(&[f64]) -> (Vec<C64>, Vec<f64>),
-) -> Result<Calibration, String> {
-    calibrate_mode(physical, names, ids, plan, scales, 0, true, true, stats)
+    calibrate_mode(physical, names, ids, plan, scales, orientations, 0, true, stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -164,9 +151,9 @@ fn calibrate_mode(
     ids: Vec<usize>,
     plan: &[Coefficient],
     scales: usize,
+    orientations: usize,
     nbins: usize,
     physical_only: bool,
-    sc_only: bool,
     mut stats: impl FnMut(&[f64]) -> (Vec<C64>, Vec<f64>),
 ) -> Result<Calibration, String> {
     if physical.len() < 2 || ids.is_empty() || ids.iter().any(|&i| i >= physical.len()) {
@@ -221,34 +208,27 @@ fn calibrate_mode(
     let lmax = 3 * nside - 1;
     let sht = Sht::new(nside, lmax);
     let mut gcl = Vec::new();
-    if sc_only {
-        // Initialization only: no harmonic/PDF/MF loss targets are computed.
-        for x in physical.iter() {
-            gcl.push(sht.power(&sht.analysis(x)));
-        }
-    } else {
-        let (windows, _) = lp_windows(lmax);
-        let lo = physical.iter().flatten().fold(f64::INFINITY, |m, &v| m.min(v));
-        let hi = physical.iter().flatten().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
-        t.pdf_support = [lo - 0.02 * (hi - lo), hi + 0.02 * (hi - lo)];
-        let cic = Cic::new(t.pdf_support[0], t.pdf_support[1], 100);
-        let mk = Minkowski::default();
-        let (mut power, mut pdf, mut mf) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, x) in physical.iter().enumerate() {
-            let (bands, alm) = band_powers(&sht, &windows, x);
-            power.push(bands);
-            pdf.push(cic.forward(x));
-            mf.push(mk.forward(&sht, x).0);
-            gcl.push(if physical_only { sht.power(&alm) } else { sht.power(&sht.analysis(&gauss[i])) });
-        }
-        let re = |v: Vec<C64>| v.into_iter().map(|c| c.re).collect::<Vec<f64>>();
-        let (m, v) = population(&power, &ids);
-        (t.power_mean, t.power_var) = (re(m), v);
-        let (m, v) = population(&pdf, &ids);
-        (t.pdf_mean, t.pdf_var) = (re(m), v);
-        let (m, v) = population(&mf, &ids);
-        (t.mf_mean, t.mf_var) = (re(m), v);
+    let (windows, _) = lp_windows(lmax);
+    let lo = physical.iter().flatten().fold(f64::INFINITY, |m, &v| m.min(v));
+    let hi = physical.iter().flatten().fold(f64::NEG_INFINITY, |m, &v| m.max(v));
+    t.pdf_support = [lo - 0.02 * (hi - lo), hi + 0.02 * (hi - lo)];
+    let cic = Cic::new(t.pdf_support[0], t.pdf_support[1], 100);
+    let mk = Minkowski::default();
+    let (mut power, mut pdf, mut mf) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, x) in physical.iter().enumerate() {
+        let (bands, alm) = band_powers(&sht, &windows, x);
+        power.push(bands);
+        pdf.push(cic.forward(x));
+        mf.push(mk.forward(&sht, x).0);
+        gcl.push(if physical_only { sht.power(&alm) } else { sht.power(&sht.analysis(&gauss[i])) });
     }
+    let re = |v: Vec<C64>| v.into_iter().map(|c| c.re).collect::<Vec<f64>>();
+    let (m, v) = population(&power, &ids);
+    (t.power_mean, t.power_var) = (re(m), v);
+    let (m, v) = population(&pdf, &ids);
+    (t.pdf_mean, t.pdf_var) = (re(m), v);
+    let (m, v) = population(&mf, &ids);
+    (t.mf_mean, t.mf_var) = (re(m), v);
     t.initialization_cl = (0..=lmax).map(|l| ids.iter().map(|&k| gcl[k][l]).sum::<f64>() / ids.len() as f64).collect();
     t.initialization_reference_mean = if physical_only { 0.0 } else { gauss[ids[0]].iter().sum::<f64>() / npix as f64 };
     // Every variance the ratio terms read must be finite and positive: the
@@ -264,10 +244,9 @@ fn calibrate_mode(
     }
     Ok(Calibration {
         physical_only,
-        sc_only,
         nside,
         scales,
-        orientations: 4,
+        orientations,
         kernel: 5,
         plan_len: n,
         references: names,
@@ -296,9 +275,9 @@ impl Calibration {
     pub fn to_json(&self) -> Value {
         let t = &self.targets;
         json!({
-            "schema": if self.sc_only { "stl-ensemble-physical-sc-calibration-1" } else if self.physical_only { "stl-ensemble-physical-calibration-1" } else { "stl-ensemble-calibration-1" },
-            "method": if self.sc_only { "Physical-only v1.1.0 (2026-11-04), physical SC only, centered physical variable" } else if self.physical_only { "Physical-only v1.1.0 (2026-11-04), four blocks, centered physical variable" } else { "P. Campeti, STL_ensemble v2 (variance ratio), five blocks" },
-            "physical_only": self.physical_only, "sc_only": self.sc_only,
+            "schema": if self.physical_only { "stl-ensemble-physical-calibration-1" } else { "stl-ensemble-calibration-1" },
+            "method": if self.physical_only { "Physical-only v1.1.0 (2026-11-04), centered physical variable, selected blocks" } else { "P. Campeti, STL_ensemble v2 (variance ratio), five blocks" },
+            "physical_only": self.physical_only,
             "nside": self.nside, "scales": self.scales, "orientations": self.orientations, "kernel": self.kernel,
             "gauge": "cosmo", "fewer": false, "plan_len": self.plan_len,
             "references": self.references, "bootstrap_ids": self.bootstrap_ids,
@@ -317,25 +296,19 @@ impl Calibration {
     /// Reads a calibration written by [`Calibration::to_json`]; errors on
     /// another schema or a missing field.
     pub fn from_json(v: &Value) -> Result<Self, String> {
-        let (physical_only, sc_only) = match v["schema"].as_str() {
-            Some("stl-ensemble-calibration-1") => (false, false),
-            Some("stl-ensemble-physical-calibration-1") => (true, false),
-            Some("stl-ensemble-physical-sc-calibration-1") => (true, true),
-            _ => return Err("not a stl-ensemble calibration".into()),
+        let physical_only = match v["schema"].as_str() {
+            Some("stl-ensemble-calibration-1") => false,
+            Some("stl-ensemble-physical-calibration-1") => true,
+            _ => return Err("not a supported stl-ensemble calibration (recalibrate)".into()),
         };
-        // Legacy calibrations did not include these flags; if present they
-        // must agree with the schema, which fixes the objective semantics.
-        for (key, expected) in [("physical_only", physical_only), ("sc_only", sc_only)] {
-            if v.get(key).is_some_and(|flag| flag.as_bool() != Some(expected)) {
-                return Err(format!("calibration: {key} disagrees with schema"));
-            }
+        if v.get("physical_only").is_some_and(|flag| flag.as_bool() != Some(physical_only)) {
+            return Err("calibration: physical_only disagrees with schema".into());
         }
         let u = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or(format!("calibration: no {k}"));
         let t = &v["targets"];
         let sup = floats(t, "pdf_support")?;
         Ok(Calibration {
             physical_only,
-            sc_only,
             nside: u("nside")?,
             scales: u("scales")?,
             orientations: u("orientations")?,

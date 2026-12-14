@@ -28,6 +28,7 @@ use crate::neighbours::{children, dilate_fine, parents};
 use crate::plan::{Coefficient, Family};
 use num_complex::Complex64;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const ZERO: Complex64 = Complex64::new(0.0, 0.0);
 
@@ -720,8 +721,9 @@ struct Block {
     block: Vec<i64>,
     a1: Vec<i64>,
     domain: Vec<i64>,
-    /// Convolution from the domain to the rows `a1`.
-    conv: ConvPlan,
+    /// Convolution from the domain to the rows `a1` (shared between sweeps
+    /// and evaluations: the geometry depends only on the block).
+    conv: Arc<ConvPlan>,
     rows_a1: Vec<usize>,
     f_in_a1: Vec<usize>,
     /// `[B, C, L, |a1|]`.
@@ -738,7 +740,7 @@ impl Block {
     fn new(engine: &LocalEngine, n: usize, block: &[i64]) -> Self {
         let geo = engine.geo;
         let (a1, domain) = block_domains(geo, n, block);
-        let conv = geo.conv_plan(n, &domain, &a1);
+        let conv = geo.conv_plan_cached(n, block, &domain, &a1);
         let rows_a1 = positions(&domain, &a1);
         let f_in_a1 = positions(&a1, block);
         let x = engine.gather(n, &engine.maps[n], &domain);

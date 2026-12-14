@@ -4,7 +4,8 @@
 //! convolution forward / adjoint of `AdjointOps`.
 //!
 //! The geometry is computed on the fly for one domain (a block plus its
-//! halo) and never stored for the full sky.  Memory: the binding is done
+//! halo); [`crate::local::LocalGeometry`] keeps a bounded cache of the
+//! blocks between sweeps and evaluations.  Memory: the binding is done
 //! pixel by pixel (no `[G, 4, K * P]` raw buffers), positions are `u32`,
 //! and the geometry covers only the output rows that are used, so a bound
 //! stencil costs `4 G P (4 + 8)` bytes per output row (2.4 kB at `L = 2`,
@@ -377,6 +378,15 @@ impl ConvPlan {
         match self {
             ConvPlan::Whole(geo) => geo.n_in,
             ConvPlan::Chunked { grid, .. } => grid.len(),
+        }
+    }
+
+    /// Bytes held by the plan: the bound stencils of a `Whole` plan, the
+    /// grid and rows of a `Chunked` one (its geometry is rebuilt per use).
+    pub fn nbytes(&self) -> usize {
+        match self {
+            ConvPlan::Whole(geo) => geo.nbytes(),
+            ConvPlan::Chunked { grid, rows, .. } => (grid.len() + rows.len()) * std::mem::size_of::<i64>(),
         }
     }
 

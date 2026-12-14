@@ -194,3 +194,12 @@ pub fn write(dir: &Path, nside: i64, options: &FrameOptions, references: &[PathB
     std::fs::write(dir.join("rotation.json"), text).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(())
 }
+
+/// Orientations the frame of `dir` was estimated with (`rotation.json`), if
+/// that file is there.  A frame estimated with another `L` is another
+/// statistic, so a run must refuse it.
+pub fn frame_orientations(dir: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(dir.join("rotation.json")).ok()?;
+    let report: serde_json::Value = serde_json::from_str(&text).ok()?;
+    report.get("orientations")?.as_u64().map(|v| v as usize)
+}

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use stl_cli::ensemble::calibration::{calibrate, Calibration, Targets};
 use stl_cli::ensemble::cli::setup;
 use stl_cli::ensemble::lut::Lut;
-use stl_cli::ensemble::objective::EnsembleObjective;
+use stl_cli::ensemble::objective::{EnsembleObjective, Terms};
 use stl_core::sht::Sht;
 use stl_mpi::synthesis::Objective;
 
@@ -120,11 +120,11 @@ fn calibration_matches_python() {
     assert!(gerr <= 2, "{gerr} Gaussian knots differ (f32 rounding of erfinv)");
     let ids: Vec<usize> = f(case, "bootstrap_ids").iter().map(|&v| v as usize).collect();
     let scales = m["scales"].as_u64().unwrap() as usize;
-    let (geo, cfg, plan) = setup(nside, scales, 256);
+    let (geo, cfg, plan) = setup(nside, scales, 256, 4);
     let out = stl_mpi::threads::run_ranks(1, |comm| {
         let dummy = vec![Complex64::new(0.0, 0.0); plan.len()];
         let probe = Objective::new(&geo, &cfg, &plan, &dummy, 1, 1, comm);
-        calibrate(&refs, vec![], ids.clone(), &plan, scales, 8192, |x| probe.statistics_moments(&probe.slice(x))).unwrap()
+        calibrate(&refs, vec![], ids.clone(), &plan, scales, 4, 8192, |x| probe.statistics_moments(&probe.slice(x))).unwrap()
     });
     let cal = &out[0];
     let t = &cal.targets;
@@ -159,7 +159,6 @@ fn fixture_calibration() -> Calibration {
     let sup = g("pdf_support");
     Calibration {
         physical_only: false,
-        sc_only: false,
         nside: m["nside"].as_u64().unwrap() as usize,
         scales: m["scales"].as_u64().unwrap() as usize,
         orientations: 4,
@@ -196,13 +195,13 @@ fn objective_matches_python() {
     let m = meta(case);
     let cal = fixture_calibration();
     let members = m["members"].as_u64().unwrap() as usize;
-    let (geo, cfg, plan) = setup(cal.nside, cal.scales, 256);
+    let (geo, cfg, plan) = setup(cal.nside, cal.scales, 256, 4);
     let x = f(case, "members");
     let out = stl_mpi::threads::run_ranks(1, |comm| {
         let dummy = vec![Complex64::new(0.0, 0.0); members * plan.len()];
         let og = Objective::new(&geo, &cfg, &plan, &dummy, members, 1, comm);
         let ok = Objective::with_partition(&geo, &cfg, &plan, &dummy, members, 1, comm, og.dec.clone(), og.part.clone());
-        let obj = EnsembleObjective::new(&og, &ok, None, &cal, &plan, members, 0, m["ps_variance_upper"].as_f64().unwrap()).unwrap();
+        let obj = EnsembleObjective::new(&og, &ok, None, &cal, &plan, members, 0, m["ps_variance_upper"].as_f64().unwrap(), Terms::ALL).unwrap();
         let (k, _) = obj.physical(&x);
         let (loss, grad) = obj.loss_and_grad(&x);
         let blocks = *obj.last.borrow();
@@ -256,13 +255,13 @@ fn device_terms_match_the_host() {
     let m = meta(case);
     let cal = fixture_calibration();
     let members = m["members"].as_u64().unwrap() as usize;
-    let (geo, cfg, plan) = setup(cal.nside, cal.scales, 256);
+    let (geo, cfg, plan) = setup(cal.nside, cal.scales, 256, 4);
     let x = f(case, "members");
     let out = stl_mpi::threads::run_ranks(1, |comm| {
         let dummy = vec![Complex64::new(0.0, 0.0); members * plan.len()];
         let og = Objective::new(&geo, &cfg, &plan, &dummy, members, 1, comm);
         let ok = Objective::with_partition(&geo, &cfg, &plan, &dummy, members, 1, comm, og.dec.clone(), og.part.clone());
-        let mut obj = EnsembleObjective::new(&og, &ok, None, &cal, &plan, members, 0, m["ps_variance_upper"].as_f64().unwrap()).unwrap();
+        let mut obj = EnsembleObjective::new(&og, &ok, None, &cal, &plan, members, 0, m["ps_variance_upper"].as_f64().unwrap(), Terms::ALL).unwrap();
         let (_, host) = obj.loss_and_grad(&x);
         let hb = *obj.last.borrow();
         obj.use_device_terms(gpu.clone()).unwrap();

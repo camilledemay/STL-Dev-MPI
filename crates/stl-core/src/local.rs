@@ -19,7 +19,9 @@ use crate::neighbours::{dilate_fine, parents};
 use crate::stencil::Gauge;
 use crate::wavelet::wavelet_weights;
 use num_complex::Complex64;
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex};
 
 /// Index of each `ids` entry in `sorted` (all must be present).
 pub fn positions(sorted: &[i64], ids: &[i64]) -> Vec<usize> {
@@ -69,7 +71,98 @@ pub struct Wave {
     /// sorted NESTED ids.
     pub domain: Vec<i64>,
     /// Convolution from `domain` to the block rows.
-    pub conv: ConvPlan,
+    pub conv: Arc<ConvPlan>,
+}
+
+/// Key of a cached block geometry.  `kind` separates the two output rows of
+/// the same block (the engine convolves to `a1`, the plain wavelet to the
+/// block itself); the rest pins the block, the level, the parameters and
+/// the frozen angle field (`angle`: address of the level's array, 0 for the
+/// sky frame).  [`LocalGeometry::set_rotation`] also clears the cache, so a
+/// replaced frame never reuses an old plan.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    kind: u8,
+    dg: usize,
+    first: i64,
+    len: usize,
+    kernel_sz: usize,
+    l: usize,
+    gauge: u8,
+    chunk: Option<usize>,
+    nside0: i64,
+    angle: usize,
+}
+
+/// Bound convolution geometry of blocks, kept between applications.
+///
+/// The geometry of a block depends only on the block, the level and the
+/// frozen rotation, so the forward sweep, the reverse sweep and every later
+/// evaluation can read the same `pos` / `w` arrays instead of recomputing
+/// the per-pixel rotated stencils.  The cache is bounded by
+/// `STL_GEOMETRY_CACHE_MB` (default 256 MiB); a plan that no longer fits is
+/// built and dropped as before.  A clone starts empty (the clone may have a
+/// different rotation).
+struct GeometryCache {
+    inner: Mutex<GeometryCacheInner>,
+}
+
+struct GeometryCacheInner {
+    plans: HashMap<CacheKey, Arc<ConvPlan>>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl Default for GeometryCache {
+    fn default() -> Self {
+        let mb = std::env::var("STL_GEOMETRY_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+        Self { inner: Mutex::new(GeometryCacheInner { plans: HashMap::new(), bytes: 0, budget: mb << 20 }) }
+    }
+}
+
+impl Clone for GeometryCache {
+    fn clone(&self) -> Self {
+        let budget = self.inner.lock().map(|g| g.budget).unwrap_or(0);
+        Self { inner: Mutex::new(GeometryCacheInner { plans: HashMap::new(), bytes: 0, budget }) }
+    }
+}
+
+impl std::fmt::Debug for GeometryCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.inner.lock() {
+            Ok(g) => f.debug_struct("GeometryCache").field("plans", &g.plans.len()).field("bytes", &g.bytes).field("budget", &g.budget).finish(),
+            Err(_) => f.write_str("GeometryCache { poisoned }"),
+        }
+    }
+}
+
+impl GeometryCache {
+    fn get(&self, key: &CacheKey) -> Option<Arc<ConvPlan>> {
+        self.inner.lock().ok()?.plans.get(key).cloned()
+    }
+
+    /// Stores `plan` when the budget allows and returns the plan to use
+    /// (the first one wins when two threads build the same block).
+    fn insert(&self, key: CacheKey, plan: ConvPlan) -> Arc<ConvPlan> {
+        let bytes = plan.nbytes();
+        let Ok(mut cache) = self.inner.lock() else { return Arc::new(plan) };
+        if let Some(hit) = cache.plans.get(&key) {
+            return Arc::clone(hit);
+        }
+        let plan = Arc::new(plan);
+        if cache.bytes + bytes <= cache.budget {
+            cache.bytes += bytes;
+            cache.plans.insert(key, Arc::clone(&plan));
+        }
+        plan
+    }
+
+    fn clear(&self) {
+        if let Ok(mut cache) = self.inner.lock() {
+            cache.plans.clear();
+            cache.bytes = 0;
+        }
+    }
 }
 
 /// Geometry parameters of the engine; operators are built per domain.
@@ -97,6 +190,8 @@ pub struct LocalGeometry {
     /// Per-level per-pixel stencil offsets of the orientation-aligned frame,
     /// in radians (`rotation[dg][p]`, one array per level, `None`: sky frame).
     pub rotation: Option<Vec<AngleField>>,
+    /// Bound geometry of the blocks, reused between applications (bounded).
+    geometry_cache: GeometryCache,
 }
 
 impl LocalGeometry {
@@ -116,6 +211,7 @@ impl LocalGeometry {
             down_params: DecimationParams::default(),
             conv_chunk: None,
             rotation: None,
+            geometry_cache: GeometryCache::default(),
         }
     }
 
@@ -124,6 +220,7 @@ impl LocalGeometry {
     /// from `angles` keep the sky frame.
     pub fn set_rotation(&mut self, angles: Vec<Vec<f32>>) {
         self.rotation = Some(angles.into_iter().map(std::sync::Arc::new).collect());
+        self.geometry_cache.clear();
     }
 
     /// Offsets of level `dg`, or `None` when that level keeps the sky frame.
@@ -180,12 +277,49 @@ impl LocalGeometry {
         )
     }
 
+    /// Cached [`conv_plan`](Self::conv_plan): `block` is the contiguous
+    /// output block of level `dg`, `grid` its convolution domain and `rows`
+    /// its output rows, all deterministic in `block`.  `kind` separates the
+    /// callers of the same block (engine rows `a1`, plain wavelet rows
+    /// `block`).  The forward sweep, the reverse sweep and every later
+    /// evaluation share one `ConvGeometry`, hence one `pos` / `w` array
+    /// precomputed once from the frozen angles.  Plans with `conv_chunk`
+    /// set are not cached (their geometry is rebuilt by design).
+    fn plan_cached(&self, kind: u8, dg: usize, block: &[i64], grid: &[i64], rows: &[i64]) -> Arc<ConvPlan> {
+        let contiguous = !block.is_empty() && block[0] + block.len() as i64 - 1 == block[block.len() - 1];
+        if !contiguous || self.conv_chunk.is_some() {
+            return Arc::new(self.conv_plan(dg, grid, rows));
+        }
+        let key = CacheKey {
+            kind,
+            dg,
+            first: block[0],
+            len: block.len(),
+            kernel_sz: self.kernel_sz,
+            l: self.l,
+            gauge: self.gauge as u8,
+            chunk: self.conv_chunk,
+            nside0: self.nside0,
+            angle: self.rotation.as_ref().and_then(|r| r.get(dg)).map_or(0, |a| Arc::as_ptr(a) as usize),
+        };
+        if let Some(plan) = self.geometry_cache.get(&key) {
+            return plan;
+        }
+        self.geometry_cache.insert(key, self.conv_plan(dg, grid, rows))
+    }
+
+    /// [`plan_cached`](Self::plan_cached) for the engine's block rows `a1`
+    /// (`block_domains`).
+    pub(crate) fn conv_plan_cached(&self, dg: usize, block: &[i64], grid: &[i64], rows: &[i64]) -> Arc<ConvPlan> {
+        self.plan_cached(0, dg, block, grid, rows)
+    }
+
     /// Wavelet of `x_level` `[R, N_dg]` on `block`: `z` `[R, L, |block|]`.
     pub fn wave(&self, x_level: &[f64], block: &[i64], dg: usize) -> Wave {
         let n = self.pixels(dg);
         let rows = x_level.len() / n;
         let domain = dilate_fine(block, self.nside(dg), self.conv_rings);
-        let conv = self.conv_plan(dg, &domain, block);
+        let conv = self.plan_cached(1, dg, block, &domain, block);
         let x: Vec<f64> = x_level.chunks(n).flat_map(|row| domain.iter().map(move |&i| row[i as usize])).collect();
         let y = conv.forward(&self.kernel, &x, rows);
         let (l, m) = (self.l, block.len());
@@ -314,4 +448,41 @@ pub fn modulus_vjp(z: &[Complex64], g: &[f64]) -> Vec<Complex64> {
             gi * v / if mag == 0.0 { 1.0 } else { mag }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cached plan is the uncached geometry, bit for bit, in both
+    /// directions (forward and adjoint read the same `pos`/`w`), and a
+    /// second call returns it.  Changing the frame clears the cache.
+    #[test]
+    fn cached_conv_plan_is_the_uncached_one() {
+        let mut geo = LocalGeometry::new(8, 5, 4, Gauge::Cosmo, 64);
+        let npix = geo.pixels(0);
+        let angles: Vec<f32> = (0..npix).map(|i| (i as f32 * 0.017).sin()).collect();
+        geo.set_rotation(vec![angles]);
+        let nside = geo.nside(0);
+        let block: Vec<i64> = (0..57).collect();
+        let a1 = dilate_fine(&block, nside, geo.conv_rings);
+        let domain = dilate_fine(&a1, nside, geo.conv_rings);
+        let cached = geo.conv_plan_cached(0, &block, &domain, &a1);
+        let plain = geo.conv_plan(0, &domain, &a1);
+        let x: Vec<f64> = (0..domain.len()).map(|i| ((i * 37) % 101) as f64 / 101.0).collect();
+        let a = cached.forward(&geo.kernel, &x, 1);
+        let b = plain.forward(&geo.kernel, &x, 1);
+        assert_eq!(a.len(), b.len());
+        for (u, v) in a.iter().zip(&b) {
+            assert_eq!(u.to_bits(), v.to_bits());
+        }
+        let adj = cached.adjoint(&geo.kernel, &a, 1);
+        let plain_adj = plain.adjoint(&geo.kernel, &a, 1);
+        for (u, v) in adj.iter().zip(&plain_adj) {
+            assert_eq!(u.to_bits(), v.to_bits());
+        }
+        assert!(Arc::ptr_eq(&cached, &geo.conv_plan_cached(0, &block, &domain, &a1)));
+        geo.set_rotation(vec![vec![0.0; npix]]);
+        assert!(!Arc::ptr_eq(&cached, &geo.conv_plan_cached(0, &block, &domain, &a1)));
+    }
 }

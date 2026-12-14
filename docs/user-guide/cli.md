@@ -256,6 +256,7 @@ Example: [multi-rank runs](../tutorials/mpi.md).
 | `STL_GPU_DEVICE` | device of a rank (default: local rank modulo the visible devices) |
 | `STL_GPU_FIELDS`, `STL_GPU_CONV` | defaults of `--gpu-fields`, `--gpu-conv` |
 | `STL_GPU_CACHE_MB`, `STL_HOST_CACHE_MB` | budgets of the device and host geometry caches |
+| `STL_GEOMETRY_CACHE_MB` | CPU engine budget for the block convolution geometry kept between sweeps and evaluations (default 256; 0 disables) |
 | `STL_GPU_THREADS` | host threads of the GPU setup per rank |
 | `STL_GPU_SYNC=1`, `STL_GPU_PROFILE=1` | synchronise after every kernel; profile the geometry phases |
 | `STL_THREADS` | threads of `stl-synth2d` and of the harmonic terms of `stl-ensemble` |
